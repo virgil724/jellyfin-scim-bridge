@@ -1,0 +1,126 @@
+# Example: the bridge next to Jellyfin in namespace "jellyfin". Adjust the namespace, the
+# Jellyfin Service URL and the Pocket ID namespace in the NetworkPolicy.
+# Secrets (create them yourself, do not commit them in plain text):
+#   kubectl -n jellyfin create secret generic jellyfin-scim \
+#     --from-literal=token="$(openssl rand -hex 24)" \
+#     --from-literal=jellyfin-api-key=<admin API key from Dashboard > API Keys>
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellyfin-scim
+  namespace: jellyfin
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellyfin-scim
+  namespace: jellyfin
+spec:
+  replicas: 1                       # single instance: the state file is not shared
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellyfin-scim
+  template:
+    metadata:
+      labels:
+        app: jellyfin-scim
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: scim
+          image: ghcr.io/virgil724/jellyfin-scim-bridge:main
+          env:
+            - name: JELLYFIN_URL
+              value: http://jellyfin.jellyfin.svc.cluster.local:8096
+            - name: JELLYFIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: jellyfin-scim
+                  key: jellyfin-api-key
+            - name: SCIM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: jellyfin-scim
+                  key: token
+            - name: STATE_FILE
+              value: /state/state.json
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 60
+            timeoutSeconds: 40      # single-threaded: a probe can wait behind a slow Jellyfin call
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 24Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: jellyfin-scim
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellyfin-scim
+  namespace: jellyfin
+spec:
+  selector:
+    app: jellyfin-scim
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only Pocket ID may call the bridge (it also needs the bearer token).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jellyfin-scim
+  namespace: jellyfin
+spec:
+  podSelector:
+    matchLabels:
+      app: jellyfin-scim
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pocket-id
+      ports:
+        - port: 8080
+          protocol: TCP
