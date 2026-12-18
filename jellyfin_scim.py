@@ -103,8 +103,15 @@ def jf_user(user_id):
     return jf("GET", f"/Users/{user_id}")
 
 
+def jf_users():
+    users = jf("GET", "/Users")
+    if not isinstance(users, list):
+        raise ScimError(502, "jellyfin GET /Users returned unexpected response")
+    return users
+
+
 def jf_user_by_name(name):
-    for u in jf("GET", "/Users") or []:
+    for u in jf_users():
         if u["Name"].lower() == name:
             return u
     return None
@@ -277,12 +284,14 @@ def route(method, parts, body):
     if kind == "Users":
         if method == "GET" and rid is None:
             resources = []
-            for user_id in list(state["users"]):
-                user = jf_user(user_id)
-                if user:
-                    resources.append(user_resource(user, state["users"][user_id]))
-                else:
-                    del state["users"][user_id]
+            if state["users"]:
+                users_by_id = {u["Id"]: u for u in jf_users()}
+                for user_id in list(state["users"]):
+                    user = users_by_id.get(user_id)
+                    if user:
+                        resources.append(user_resource(user, state["users"][user_id]))
+                    else:
+                        del state["users"][user_id]
             result = 200, list_response(resources)
         elif method == "GET":
             user, rec = managed_user(state, rid)

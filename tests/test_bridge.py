@@ -28,6 +28,8 @@ class FakeJellyfin:
         self.users = {}
         self.passwords = {}
         self.sso = {"pocketid": {"CanonicalLinks": {}, "OidClientId": "x"}}
+        self.requests = []
+        self.users_list_response = None
 
     def add(self, name, admin=False, provider=SSO, disabled=False):
         uid = uuid.uuid4().hex
@@ -37,7 +39,10 @@ class FakeJellyfin:
         return uid
 
     def handle(self, method, path, query, body):
+        self.requests.append((method, path))
         if method == "GET" and path == "/Users":
+            if self.users_list_response is not None:
+                return self.users_list_response
             return 200, list(self.users.values())
         if method == "POST" and path == "/Users/New":
             uid = self.add(body["Name"], provider=DEFAULT)
@@ -222,6 +227,69 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in listing["Resources"]], [user["id"]])
         del FAKE.users[user["id"]]  # removed in Jellyfin by hand
         self.assertEqual(call("GET", "/Users")[1]["totalResults"], 0)
+
+    def test_list_skips_jellyfin_when_no_managed_users(self):
+        FAKE.add("unmanaged@example.org")
+        FAKE.requests.clear()
+        status, listing = call("GET", "/Users")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing, {
+            "schemas": [jellyfin_scim.LIST_SCHEMA],
+            "totalResults": 0,
+            "startIndex": 1,
+            "itemsPerPage": 0,
+            "Resources": [],
+        })
+        self.assertEqual(FAKE.requests, [])
+
+    def test_list_batches_jellyfin_lookup_and_prunes_stale_users(self):
+        FAKE.add("unmanaged@example.org")
+        _, u1 = call("POST", "/Users", scim_user("pid-1", "a@example.org"))
+        _, u2 = call("POST", "/Users", scim_user("pid-2", "b@example.org", active=False))
+        _, u3 = call("POST", "/Users", scim_user("pid-3", "c@example.org"))
+
+        FAKE.requests.clear()
+        status, listing = call("GET", "/Users")
+        self.assertEqual(status, 200)
+        self.assertEqual(FAKE.requests, [("GET", "/Users")])
+        self.assertEqual(listing["schemas"], [jellyfin_scim.LIST_SCHEMA])
+        self.assertEqual(listing["totalResults"], 3)
+        self.assertEqual(listing["startIndex"], 1)
+        self.assertEqual(listing["itemsPerPage"], 3)
+        self.assertEqual(
+            [(r["id"], r["externalId"], r["userName"], r["active"]) for r in listing["Resources"]],
+            sorted([
+                (u1["id"], "pid-1", "a@example.org", True),
+                (u2["id"], "pid-2", "b@example.org", False),
+                (u3["id"], "pid-3", "c@example.org", True),
+            ]),
+        )
+
+        # Delete one managed user directly in Jellyfin and verify single-call pruning
+        del FAKE.users[u2["id"]]
+        FAKE.requests.clear()
+        status, listing = call("GET", "/Users")
+        self.assertEqual(status, 200)
+        self.assertEqual(FAKE.requests, [("GET", "/Users")])
+        self.assertEqual([r["id"] for r in listing["Resources"]], sorted([u1["id"], u3["id"]]))
+        with open(os.environ["STATE_FILE"], encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(set(saved["users"]), {u1["id"], u3["id"]})
+
+    def test_list_does_not_wipe_state_on_unexpected_jellyfin_response(self):
+        _, u1 = call("POST", "/Users", scim_user("pid-1", "a@example.org"))
+        for bad_response in ((404, None), (200, {"not": "a list"})):
+            FAKE.users_list_response = bad_response
+            status, payload = call("GET", "/Users")
+            self.assertEqual(status, 502)
+            self.assertEqual(payload["status"], "502")
+            with open(os.environ["STATE_FILE"], encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertIn(u1["id"], saved["users"])
+        FAKE.users_list_response = None
+        status, listing = call("GET", "/Users")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in listing["Resources"]], [u1["id"]])
 
     def test_user_without_email_is_rejected(self):
         body = scim_user("pid-1", "a@example.org")
