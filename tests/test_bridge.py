@@ -258,11 +258,11 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(listing["itemsPerPage"], 3)
         self.assertEqual(
             [(r["id"], r["externalId"], r["userName"], r["active"]) for r in listing["Resources"]],
-            [
+            sorted([
                 (u1["id"], "pid-1", "a@example.org", True),
                 (u2["id"], "pid-2", "b@example.org", False),
                 (u3["id"], "pid-3", "c@example.org", True),
-            ],
+            ]),
         )
 
         # Delete one managed user directly in Jellyfin and verify single-call pruning
@@ -271,7 +271,7 @@ class BridgeTest(unittest.TestCase):
         status, listing = call("GET", "/Users")
         self.assertEqual(status, 200)
         self.assertEqual(FAKE.requests, [("GET", "/Users")])
-        self.assertEqual([r["id"] for r in listing["Resources"]], [u1["id"], u3["id"]])
+        self.assertEqual([r["id"] for r in listing["Resources"]], sorted([u1["id"], u3["id"]]))
         with open(os.environ["STATE_FILE"], encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual(set(saved["users"]), {u1["id"], u3["id"]})
